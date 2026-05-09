@@ -1,0 +1,699 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Addy the Bratty</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #111;
+    color: #fff;
+    font-family: 'Courier New', monospace;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: flex-start;
+    user-select: none;
+  }
+  h1 {
+    margin: 16px 0 4px;
+    font-size: 28px;
+    color: #ff77c6;
+    text-shadow: 2px 2px 0 #000, 0 0 8px #ff77c6;
+    letter-spacing: 2px;
+  }
+  #subtitle {
+    margin: 0 0 12px;
+    font-size: 12px;
+    color: #aaa;
+  }
+  #hud {
+    width: 456px;
+    display: flex;
+    justify-content: space-between;
+    margin-bottom: 6px;
+    font-size: 14px;
+  }
+  #game {
+    background: #000;
+    border: 2px solid #444;
+    image-rendering: pixelated;
+  }
+  #message {
+    margin-top: 10px;
+    height: 24px;
+    font-size: 18px;
+    color: #ffd866;
+  }
+  #help {
+    margin-top: 8px;
+    font-size: 12px;
+    color: #888;
+    text-align: center;
+    max-width: 480px;
+    line-height: 1.5;
+  }
+  .key {
+    display: inline-block;
+    padding: 1px 6px;
+    border: 1px solid #555;
+    border-radius: 3px;
+    background: #222;
+    color: #eee;
+  }
+</style>
+</head>
+<body>
+  <h1>ADDY THE BRATTY</h1>
+  <div id="subtitle">a sweaty, smelly maze-chase &mdash; can she escape Brother &amp; Uncle Ducky?</div>
+  <div id="hud">
+    <div>SCORE: <span id="score">0</span></div>
+    <div>LIVES: <span id="lives">3</span></div>
+    <div>LEVEL: <span id="level">1</span></div>
+  </div>
+  <canvas id="game" width="456" height="504"></canvas>
+  <div id="message">Press any arrow key (or WASD) to start</div>
+  <div id="help">
+    Move with <span class="key">&larr;</span><span class="key">&uarr;</span><span class="key">&darr;</span><span class="key">&rarr;</span> or <span class="key">W</span><span class="key">A</span><span class="key">S</span><span class="key">D</span>.
+    Eat all the pellets. Grab a <b style="color:#ff77c6">stink cloud</b> to turn the boys blue and chomp them back to their cage.
+    <span class="key">P</span> pauses, <span class="key">R</span> restarts.
+  </div>
+
+<script>
+(() => {
+  const TILE = 24;
+  const COLS = 19;
+  const ROWS = 21;
+
+  // # wall, . pellet, o power (stink cloud), space empty, - ghost door, A addy spawn, G ghost spawn
+  const RAW_MAZE = [
+    "###################",
+    "#........#........#",
+    "#o##.###.#.###.##o#",
+    "#.................#",
+    "#.##.#.#####.#.##.#",
+    "#....#...#...#....#",
+    "####.### # ###.####",
+    "   #.# G G #.#     ",
+    "####.# ##-## #.####",
+    "    .  #   #  .    ",
+    "####.# ##### #.####",
+    "   #.#       #.#   ",
+    "####.# ##### #.####",
+    "#........#........#",
+    "#.##.###.#.###.##.#",
+    "#o.#....A......#.o#",
+    "##.#.#.#####.#.#.##",
+    "#....#...#...#....#",
+    "#.######.#.######.#",
+    "#.................#",
+    "###################"
+  ];
+
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const scoreEl = document.getElementById('score');
+  const livesEl = document.getElementById('lives');
+  const levelEl = document.getElementById('level');
+  const msgEl = document.getElementById('message');
+
+  // Build mutable grid + record spawn points + count pellets
+  let grid;
+  let pelletCount;
+  let addySpawn;
+  let ghostSpawns;
+
+  function buildLevel() {
+    grid = [];
+    pelletCount = 0;
+    addySpawn = { x: 9, y: 15 };
+    ghostSpawns = [];
+    for (let y = 0; y < ROWS; y++) {
+      const row = [];
+      for (let x = 0; x < COLS; x++) {
+        const c = RAW_MAZE[y][x];
+        if (c === '#') row.push('#');
+        else if (c === '-') row.push('-');
+        else if (c === '.') { row.push('.'); pelletCount++; }
+        else if (c === 'o') { row.push('o'); pelletCount++; }
+        else if (c === 'A') { addySpawn = { x, y }; row.push(' '); }
+        else if (c === 'G') { ghostSpawns.push({ x, y }); row.push(' '); }
+        else row.push(' ');
+      }
+      grid.push(row);
+    }
+    if (ghostSpawns.length === 0) ghostSpawns.push({ x: 9, y: 9 });
+  }
+
+  // Entities
+  let addy, ghosts;
+  let score = 0, lives = 3, level = 1;
+  let frightTimer = 0;
+  let running = false;
+  let paused = false;
+  let gameOver = false;
+  let won = false;
+
+  const DIRS = {
+    left:  { x: -1, y: 0 },
+    right: { x:  1, y: 0 },
+    up:    { x:  0, y: -1 },
+    down:  { x:  0, y: 1 }
+  };
+
+  function isWall(x, y, allowDoor=false) {
+    if (y < 0 || y >= ROWS) return true;
+    // tunnel wrap
+    if (x < 0 || x >= COLS) return false;
+    const c = grid[y][x];
+    if (c === '#') return true;
+    if (c === '-' && !allowDoor) return true;
+    return false;
+  }
+
+  function wrapX(x) {
+    if (x < 0) return COLS - 1;
+    if (x >= COLS) return 0;
+    return x;
+  }
+
+  function spawnAddy() {
+    addy = {
+      x: addySpawn.x,
+      y: addySpawn.y,
+      px: addySpawn.x * TILE,
+      py: addySpawn.y * TILE,
+      dir: DIRS.left,
+      nextDir: DIRS.left,
+      speed: 2,
+      mouth: 0,
+      alive: true
+    };
+  }
+
+  function spawnGhosts() {
+    const palette = [
+      { name: 'Brother',     color: '#5fa9ff', accent: '#1147a8' },
+      { name: 'Uncle Ducky', color: '#ffd84d', accent: '#a86b00' }
+    ];
+    ghosts = [];
+    for (let i = 0; i < palette.length; i++) {
+      const s = ghostSpawns[i % ghostSpawns.length];
+      ghosts.push({
+        name: palette[i].name,
+        color: palette[i].color,
+        accent: palette[i].accent,
+        x: s.x, y: s.y,
+        px: s.x * TILE, py: s.y * TILE,
+        dir: i === 0 ? DIRS.left : DIRS.right,
+        speed: 1.6,
+        frightened: false,
+        eaten: false,
+        eatenTimer: 0
+      });
+    }
+  }
+
+  function reset(fullReset) {
+    if (fullReset) {
+      score = 0;
+      lives = 3;
+      level = 1;
+    }
+    gameOver = false;
+    won = false;
+    buildLevel();
+    spawnAddy();
+    spawnGhosts();
+    frightTimer = 0;
+    paused = false;
+    running = false;
+    msgEl.textContent = gameOver ? 'GAME OVER &mdash; press R to restart' : 'Press any arrow key (or WASD) to start';
+    updateHud();
+  }
+
+  function updateHud() {
+    scoreEl.textContent = score;
+    livesEl.textContent = lives;
+    levelEl.textContent = level;
+  }
+
+  // Input
+  const keymap = {
+    ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDown: 'down',
+    a: 'left', d: 'right', w: 'up', s: 'down',
+    A: 'left', D: 'right', W: 'up', S: 'down'
+  };
+  window.addEventListener('keydown', (e) => {
+    if (e.key === 'p' || e.key === 'P') {
+      if (running && !gameOver) {
+        paused = !paused;
+        msgEl.textContent = paused ? 'PAUSED' : '';
+      }
+      return;
+    }
+    if (e.key === 'r' || e.key === 'R') {
+      // Win → next round (keep score/lives); GameOver or mid-game → full restart
+      reset(!won);
+      return;
+    }
+    const dir = keymap[e.key];
+    if (dir) {
+      addy.nextDir = DIRS[dir];
+      if (!running && !gameOver) {
+        running = true;
+        msgEl.textContent = '';
+      }
+      e.preventDefault();
+    }
+  });
+
+  // Tolerance-based alignment: an entity is "at" a tile when its pixel position
+  // is within half a frame's movement of the tile center. This avoids the
+  // floating-point trap where e.g. 1.6 * 15 !== 24 exactly, which would let
+  // entities glide past every wall.
+  function aligned(entity) {
+    const tol = Math.max(entity.speed * 0.5, 0.001);
+    const tx = Math.round(entity.px / TILE) * TILE;
+    const ty = Math.round(entity.py / TILE) * TILE;
+    return Math.abs(entity.px - tx) <= tol && Math.abs(entity.py - ty) <= tol;
+  }
+
+  function tryTurn(entity, dir, allowDoor=false) {
+    const nx = wrapX(entity.x + dir.x);
+    const ny = entity.y + dir.y;
+    if (!isWall(nx, ny, allowDoor)) {
+      entity.dir = dir;
+      return true;
+    }
+    return false;
+  }
+
+  function moveEntity(e, allowDoor=false) {
+    if (aligned(e)) {
+      // Snap to exact tile center so subsequent math stays clean
+      e.x = wrapX(Math.round(e.px / TILE));
+      e.y = Math.round(e.py / TILE);
+      e.px = e.x * TILE;
+      e.py = e.y * TILE;
+      // Try queued direction (Addy only uses nextDir)
+      if (e === addy && e.nextDir) tryTurn(e, e.nextDir, allowDoor);
+      // Check if current dir is blocked
+      const nx = wrapX(e.x + e.dir.x);
+      const ny = e.y + e.dir.y;
+      if (isWall(nx, ny, allowDoor)) return;
+    }
+    e.px += e.dir.x * e.speed;
+    e.py += e.dir.y * e.speed;
+    // Tunnel wrap (left-right)
+    if (e.px < -TILE) e.px = COLS * TILE;
+    if (e.px > COLS * TILE) e.px = -TILE;
+    e.x = wrapX(Math.round(e.px / TILE));
+    e.y = Math.round(e.py / TILE);
+  }
+
+  function eatPellet() {
+    const c = grid[addy.y] && grid[addy.y][addy.x];
+    if (c === '.') {
+      grid[addy.y][addy.x] = ' ';
+      score += 10;
+      pelletCount--;
+    } else if (c === 'o') {
+      grid[addy.y][addy.x] = ' ';
+      score += 50;
+      pelletCount--;
+      frightTimer = 60 * 7; // ~7 seconds at 60fps
+      ghosts.forEach(g => { if (!g.eaten) g.frightened = true; });
+    }
+    if (pelletCount <= 0) {
+      won = true;
+      running = false;
+      level++;
+      msgEl.textContent = 'LEVEL CLEAR! Press R for next round';
+    }
+  }
+
+  function ghostAI(g) {
+    if (!aligned(g)) return;
+    g.x = wrapX(g.x);
+    g.px = g.x * TILE;
+
+    if (g.eaten) {
+      // Head back to spawn
+      const target = ghostSpawns[0];
+      pickGhostDir(g, target, true);
+      // If reached spawn, revive
+      if (g.x === target.x && g.y === target.y) {
+        g.eaten = false;
+        g.frightened = false;
+        g.speed = 1.6;
+      }
+      return;
+    }
+
+    let target;
+    if (g.frightened) {
+      // Run away from Addy
+      target = { x: COLS - 1 - addy.x, y: ROWS - 1 - addy.y };
+    } else {
+      // Chase Addy with slight personality offset
+      if (g.name === 'Brother') {
+        target = { x: addy.x, y: addy.y };
+      } else {
+        // Uncle Ducky tries to flank: aim 4 tiles ahead of Addy
+        target = { x: addy.x + addy.dir.x * 4, y: addy.y + addy.dir.y * 4 };
+      }
+    }
+    pickGhostDir(g, target, false);
+  }
+
+  function pickGhostDir(g, target, allowDoor) {
+    const opts = [];
+    const back = { x: -g.dir.x, y: -g.dir.y };
+    for (const key of ['up', 'left', 'down', 'right']) {
+      const d = DIRS[key];
+      if (d.x === back.x && d.y === back.y) continue; // no reversing
+      const nx = wrapX(g.x + d.x);
+      const ny = g.y + d.y;
+      if (isWall(nx, ny, allowDoor)) continue;
+      const dist = (nx - target.x) ** 2 + (ny - target.y) ** 2;
+      opts.push({ d, dist });
+    }
+    if (opts.length === 0) {
+      // Forced reverse
+      g.dir = back;
+      return;
+    }
+    opts.sort((a, b) => a.dist - b.dist);
+    g.dir = opts[0].d;
+  }
+
+  function checkCollisions() {
+    for (const g of ghosts) {
+      const dx = (g.px - addy.px);
+      const dy = (g.py - addy.py);
+      if (Math.abs(dx) < TILE * 0.6 && Math.abs(dy) < TILE * 0.6) {
+        if (g.eaten) continue;
+        if (g.frightened) {
+          g.eaten = true;
+          g.frightened = false;
+          g.speed = 3;
+          score += 200;
+        } else {
+          loseLife();
+          return;
+        }
+      }
+    }
+  }
+
+  function loseLife() {
+    lives--;
+    updateHud();
+    if (lives <= 0) {
+      gameOver = true;
+      running = false;
+      msgEl.textContent = 'GAME OVER &mdash; press R to restart';
+    } else {
+      spawnAddy();
+      spawnGhosts();
+      frightTimer = 0;
+      running = false;
+      msgEl.textContent = 'Caught! Press a direction to continue';
+    }
+  }
+
+  // Drawing
+  function drawMaze() {
+    for (let y = 0; y < ROWS; y++) {
+      for (let x = 0; x < COLS; x++) {
+        const c = grid[y][x];
+        const px = x * TILE, py = y * TILE;
+        if (c === '#') {
+          ctx.fillStyle = '#1a1a55';
+          ctx.fillRect(px, py, TILE, TILE);
+          ctx.strokeStyle = '#3344aa';
+          ctx.lineWidth = 2;
+          ctx.strokeRect(px + 1, py + 1, TILE - 2, TILE - 2);
+        } else if (c === '-') {
+          ctx.fillStyle = '#ff77c6';
+          ctx.fillRect(px, py + TILE / 2 - 2, TILE, 4);
+        } else if (c === '.') {
+          ctx.fillStyle = '#fff';
+          ctx.beginPath();
+          ctx.arc(px + TILE / 2, py + TILE / 2, 2, 0, Math.PI * 2);
+          ctx.fill();
+        } else if (c === 'o') {
+          // Stink cloud power pellet
+          const cx = px + TILE / 2, cy = py + TILE / 2;
+          const t = Date.now() / 200;
+          const r = 6 + Math.sin(t) * 1.5;
+          ctx.fillStyle = '#ff77c6';
+          ctx.beginPath();
+          ctx.arc(cx, cy, r, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = '#aa3388';
+          ctx.beginPath();
+          ctx.arc(cx - 3, cy - 2, 2, 0, Math.PI * 2);
+          ctx.arc(cx + 3, cy + 1, 2, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+  }
+
+  function drawAddy() {
+    const cx = addy.px + TILE / 2;
+    const cy = addy.py + TILE / 2;
+    const r = TILE / 2 - 2;
+
+    // Sweat drops trailing behind
+    ctx.fillStyle = 'rgba(120,200,255,0.7)';
+    for (let i = 1; i <= 2; i++) {
+      const tx = cx - addy.dir.x * i * 6;
+      const ty = cy - addy.dir.y * i * 6 + (i === 2 ? 3 : 0);
+      ctx.beginPath();
+      ctx.ellipse(tx, ty, 1.6, 2.4, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // Stink lines (wavy green) above her head
+    const t = Date.now() / 120;
+    ctx.strokeStyle = 'rgba(150,255,120,0.65)';
+    ctx.lineWidth = 1.2;
+    for (let i = -1; i <= 1; i++) {
+      ctx.beginPath();
+      for (let j = 0; j < 6; j++) {
+        const sx = cx + i * 4 + Math.sin(t + j * 0.6 + i) * 1.2;
+        const sy = cy - r - 2 - j * 2;
+        if (j === 0) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
+      }
+      ctx.stroke();
+    }
+
+    // Head (pink/peach)
+    ctx.fillStyle = '#ffd1b3';
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Hair: messy ponytail (color depends on facing)
+    ctx.fillStyle = '#8b3a62';
+    ctx.beginPath();
+    ctx.arc(cx, cy - r * 0.4, r * 0.8, Math.PI, Math.PI * 2);
+    ctx.fill();
+    // Ponytail blob trailing opposite of motion
+    const tailX = cx - addy.dir.x * (r + 2);
+    const tailY = cy - addy.dir.y * (r + 2) - 2;
+    ctx.beginPath();
+    ctx.arc(tailX, tailY, r * 0.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Sweaty shine
+    ctx.fillStyle = 'rgba(255,255,255,0.7)';
+    ctx.beginPath();
+    ctx.arc(cx - 3, cy - 4, 1.6, 0, Math.PI * 2);
+    ctx.arc(cx + 4, cy - 2, 1.1, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Eyes (bratty, side-glance)
+    addy.mouth = (addy.mouth + 0.25) % (Math.PI * 2);
+    const open = Math.abs(Math.sin(addy.mouth)) * 0.5 + 0.1;
+    ctx.fillStyle = '#000';
+    ctx.beginPath();
+    ctx.arc(cx - 3 + addy.dir.x * 2, cy + 1, 1.5, 0, Math.PI * 2);
+    ctx.arc(cx + 3 + addy.dir.x * 2, cy + 1, 1.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Bratty smirk / open mouth
+    ctx.strokeStyle = '#a02050';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    if (open > 0.3) {
+      ctx.arc(cx + addy.dir.x * 1, cy + 5, 2.2, 0, Math.PI);
+    } else {
+      ctx.moveTo(cx - 2 + addy.dir.x * 2, cy + 5);
+      ctx.quadraticCurveTo(cx + addy.dir.x * 3, cy + 7, cx + 3 + addy.dir.x * 2, cy + 4);
+    }
+    ctx.stroke();
+  }
+
+  function drawGhost(g) {
+    const cx = g.px + TILE / 2;
+    const cy = g.py + TILE / 2;
+    const r = TILE / 2 - 2;
+
+    let bodyColor = g.color;
+    if (g.eaten) bodyColor = null; // eyes only
+    else if (g.frightened) {
+      bodyColor = (frightTimer < 120 && Math.floor(frightTimer / 12) % 2 === 0) ? '#ffffff' : '#3344cc';
+    }
+
+    if (bodyColor) {
+      // Body
+      ctx.fillStyle = bodyColor;
+      ctx.beginPath();
+      ctx.arc(cx, cy - 1, r, Math.PI, 0);
+      ctx.lineTo(cx + r, cy + r - 2);
+      // wavy bottom
+      const wave = 3;
+      for (let i = 0; i < wave; i++) {
+        const x1 = cx + r - ((i * 2 + 1) * r) / wave;
+        const x2 = cx + r - ((i * 2 + 2) * r) / wave;
+        ctx.lineTo(x1, cy + r - 5);
+        ctx.lineTo(x2, cy + r - 2);
+      }
+      ctx.closePath();
+      ctx.fill();
+
+      // Uncle Ducky: add a duckbill
+      if (g.name === 'Uncle Ducky' && !g.frightened) {
+        ctx.fillStyle = '#ff8c1a';
+        ctx.beginPath();
+        ctx.ellipse(cx + g.dir.x * 4, cy + 2, 5, 3, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#a25500';
+        ctx.lineWidth = 0.8;
+        ctx.beginPath();
+        ctx.moveTo(cx + g.dir.x * 4 - 4, cy + 2);
+        ctx.lineTo(cx + g.dir.x * 4 + 4, cy + 2);
+        ctx.stroke();
+      }
+      // Brother: backwards baseball cap
+      if (g.name === 'Brother' && !g.frightened) {
+        ctx.fillStyle = '#cc2244';
+        ctx.beginPath();
+        ctx.arc(cx, cy - r + 2, r * 0.85, Math.PI, 0);
+        ctx.fill();
+        ctx.fillRect(cx - r * 0.85, cy - r + 1, r * 0.4, 3);
+      }
+    }
+
+    // Eyes
+    if (g.frightened && !g.eaten) {
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(cx - 3, cy, 1.5, 0, Math.PI * 2);
+      ctx.arc(cx + 3, cy, 1.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#fff';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(cx - 4, cy + 4);
+      ctx.lineTo(cx - 2, cy + 3);
+      ctx.lineTo(cx, cy + 4);
+      ctx.lineTo(cx + 2, cy + 3);
+      ctx.lineTo(cx + 4, cy + 4);
+      ctx.stroke();
+    } else {
+      ctx.fillStyle = '#fff';
+      ctx.beginPath();
+      ctx.arc(cx - 3, cy - 1, 2.4, 0, Math.PI * 2);
+      ctx.arc(cx + 3, cy - 1, 2.4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#0033aa';
+      ctx.beginPath();
+      ctx.arc(cx - 3 + g.dir.x * 1.2, cy - 1 + g.dir.y * 1.2, 1.2, 0, Math.PI * 2);
+      ctx.arc(cx + 3 + g.dir.x * 1.2, cy - 1 + g.dir.y * 1.2, 1.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  function draw() {
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    drawMaze();
+    ghosts.forEach(drawGhost);
+    drawAddy();
+
+    // Title overlays
+    if (!running && !gameOver && !won) {
+      ctx.fillStyle = 'rgba(0,0,0,0.55)';
+      ctx.fillRect(0, ROWS * TILE / 2 - 18, COLS * TILE, 36);
+      ctx.fillStyle = '#ffd866';
+      ctx.font = 'bold 16px Courier New';
+      ctx.textAlign = 'center';
+      ctx.fillText('READY!', COLS * TILE / 2, ROWS * TILE / 2 + 6);
+    }
+    if (gameOver) {
+      ctx.fillStyle = 'rgba(0,0,0,0.7)';
+      ctx.fillRect(0, ROWS * TILE / 2 - 22, COLS * TILE, 44);
+      ctx.fillStyle = '#ff5555';
+      ctx.font = 'bold 22px Courier New';
+      ctx.textAlign = 'center';
+      ctx.fillText('GAME OVER', COLS * TILE / 2, ROWS * TILE / 2 + 8);
+    }
+    if (won) {
+      ctx.fillStyle = 'rgba(0,0,0,0.7)';
+      ctx.fillRect(0, ROWS * TILE / 2 - 22, COLS * TILE, 44);
+      ctx.fillStyle = '#77ffaa';
+      ctx.font = 'bold 18px Courier New';
+      ctx.textAlign = 'center';
+      ctx.fillText('LEVEL CLEAR!', COLS * TILE / 2, ROWS * TILE / 2 + 6);
+    }
+  }
+
+  function update() {
+    if (!running || paused || gameOver || won) return;
+    moveEntity(addy, false);
+    eatPellet();
+    ghosts.forEach(g => moveEntity(g, true));
+    ghosts.forEach(ghostAI);
+    if (frightTimer > 0) {
+      frightTimer--;
+      if (frightTimer === 0) {
+        ghosts.forEach(g => { g.frightened = false; });
+      }
+    }
+    checkCollisions();
+    updateHud();
+  }
+
+  // Fixed-timestep loop so logic runs at a consistent 60 Hz even on
+  // 120/144 Hz displays. Render runs every animation frame.
+  const FIXED_DT = 1000 / 60;
+  let lastTime = 0;
+  let accumulator = 0;
+  function tick(now) {
+    if (!lastTime) lastTime = now;
+    let elapsed = now - lastTime;
+    lastTime = now;
+    if (elapsed > 200) elapsed = 200; // avoid spiral of death after tab hide
+    accumulator += elapsed;
+    let safety = 8;
+    while (accumulator >= FIXED_DT && safety-- > 0) {
+      update();
+      accumulator -= FIXED_DT;
+    }
+    draw();
+    requestAnimationFrame(tick);
+  }
+
+  reset(true);
+  requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>
