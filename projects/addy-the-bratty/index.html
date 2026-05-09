@@ -96,9 +96,9 @@
     "#.##.#.#####.#.##.#",
     "#....#...#...#....#",
     "####.### # ###.####",
-    "   #.#  G  #.#     ",
+    "   #.# G G #.#     ",
     "####.# ##-## #.####",
-    "    .  #GGG#  .    ",
+    "    .  #   #  .    ",
     "####.# ##### #.####",
     "   #.#       #.#   ",
     "####.# ##### #.####",
@@ -221,9 +221,9 @@
       score = 0;
       lives = 3;
       level = 1;
-      gameOver = false;
-      won = false;
     }
+    gameOver = false;
+    won = false;
     buildLevel();
     spawnAddy();
     spawnGhosts();
@@ -255,7 +255,8 @@
       return;
     }
     if (e.key === 'r' || e.key === 'R') {
-      reset(true);
+      // Win → next round (keep score/lives); GameOver or mid-game → full restart
+      reset(!won);
       return;
     }
     const dir = keymap[e.key];
@@ -269,8 +270,15 @@
     }
   });
 
+  // Tolerance-based alignment: an entity is "at" a tile when its pixel position
+  // is within half a frame's movement of the tile center. This avoids the
+  // floating-point trap where e.g. 1.6 * 15 !== 24 exactly, which would let
+  // entities glide past every wall.
   function aligned(entity) {
-    return (entity.px % TILE === 0) && (entity.py % TILE === 0);
+    const tol = Math.max(entity.speed * 0.5, 0.001);
+    const tx = Math.round(entity.px / TILE) * TILE;
+    const ty = Math.round(entity.py / TILE) * TILE;
+    return Math.abs(entity.px - tx) <= tol && Math.abs(entity.py - ty) <= tol;
   }
 
   function tryTurn(entity, dir, allowDoor=false) {
@@ -285,8 +293,11 @@
 
   function moveEntity(e, allowDoor=false) {
     if (aligned(e)) {
-      e.x = wrapX(e.x);
+      // Snap to exact tile center so subsequent math stays clean
+      e.x = wrapX(Math.round(e.px / TILE));
+      e.y = Math.round(e.py / TILE);
       e.px = e.x * TILE;
+      e.py = e.y * TILE;
       // Try queued direction (Addy only uses nextDir)
       if (e === addy && e.nextDir) tryTurn(e, e.nextDir, allowDoor);
       // Check if current dir is blocked
@@ -299,7 +310,7 @@
     // Tunnel wrap (left-right)
     if (e.px < -TILE) e.px = COLS * TILE;
     if (e.px > COLS * TILE) e.px = -TILE;
-    e.x = Math.round(e.px / TILE);
+    e.x = wrapX(Math.round(e.px / TILE));
     e.y = Math.round(e.py / TILE);
   }
 
@@ -644,27 +655,44 @@
     }
   }
 
-  function tick() {
-    if (running && !paused && !gameOver) {
-      moveEntity(addy, false);
-      eatPellet();
-      ghosts.forEach(g => moveEntity(g, true));
-      ghosts.forEach(ghostAI);
-      if (frightTimer > 0) {
-        frightTimer--;
-        if (frightTimer === 0) {
-          ghosts.forEach(g => { g.frightened = false; });
-        }
+  function update() {
+    if (!running || paused || gameOver || won) return;
+    moveEntity(addy, false);
+    eatPellet();
+    ghosts.forEach(g => moveEntity(g, true));
+    ghosts.forEach(ghostAI);
+    if (frightTimer > 0) {
+      frightTimer--;
+      if (frightTimer === 0) {
+        ghosts.forEach(g => { g.frightened = false; });
       }
-      checkCollisions();
-      updateHud();
+    }
+    checkCollisions();
+    updateHud();
+  }
+
+  // Fixed-timestep loop so logic runs at a consistent 60 Hz even on
+  // 120/144 Hz displays. Render runs every animation frame.
+  const FIXED_DT = 1000 / 60;
+  let lastTime = 0;
+  let accumulator = 0;
+  function tick(now) {
+    if (!lastTime) lastTime = now;
+    let elapsed = now - lastTime;
+    lastTime = now;
+    if (elapsed > 200) elapsed = 200; // avoid spiral of death after tab hide
+    accumulator += elapsed;
+    let safety = 8;
+    while (accumulator >= FIXED_DT && safety-- > 0) {
+      update();
+      accumulator -= FIXED_DT;
     }
     draw();
     requestAnimationFrame(tick);
   }
 
   reset(true);
-  tick();
+  requestAnimationFrame(tick);
 })();
 </script>
 </body>
